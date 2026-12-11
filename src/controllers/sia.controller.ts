@@ -1,0 +1,377 @@
+import { Request, Response } from 'express';
+import { Prisma, SiaMessageRole } from '@prisma/client';
+import { prisma } from '../lib/prisma';
+import { getLocalDayBounds } from '../lib/timezone';
+import { normalizeChallengeSlug } from '../lib/knowledge';
+import { coreBackendClient } from '../services/core-backend-client';
+import {
+  buildSiaSystemPrompt,
+  callCloudflareChatCompletion,
+  ensureSiaConfig,
+  isCloudflareConfigured,
+} from '../services/cloudflare-ai.service';
+
+async function getUserDailyUsage(userId: string, dailyLimit: number) {
+  const { dateStr, startUtc, endUtc } = getLocalDayBounds();
+  const usedToday = await prisma.siaMessage.count({
+    where: {
+      userId,
+      role: SiaMessageRole.USER,
+      isAdminTest: false,
+      createdAt: {
+        gte: startUtc,
+        lt: endUtc,
+      },
+    },
+  });
+  const remainingToday = Math.max(0, dailyLimit - usedToday);
+  return { dateStr, usedToday, remainingToday, dailyLimit };
+}
+
+export const getMySiaStatus = async (req: Request, res: Response): Promise<void> => {
+  if (!req.user) {
+    res.status(401).json({ error: 'Not authenticated' });
+    return;
+  }
+
+  try {
+    const [siaCfg, usedToday, platformContext, knowledgeCount] = await Promise.all([
+      ensureSiaConfig(),
+      getUserDailyUsage(req.user.id, 10).then((r) => r.usedToday),
+      coreBackendClient.getStudentContext(req.user.id),
+      prisma.siaKnowledge.count({ where: { isEnabled: true } }),
+    ]);
+
+    const { dateStr } = getLocalDayBounds();
+    const remainingToday =
+      req.user.role === 'ADMIN'
+        ? siaCfg.dailyLimitPerUser
+        : Math.max(0, siaCfg.dailyLimitPerUser - usedToday);
+
+    res.status(200).json({
+      botName: siaCfg.botName,
+      roleTitle: siaCfg.roleTitle,
+      isEnabled: siaCfg.isEnabled,
+      cloudflareConfigured: isCloudflareConfigured(),
+      model: siaCfg.cloudflareModel,
+      dailyLimit: siaCfg.dailyLimitPerUser,
+      usedToday,
+      remainingToday,
+      isUnlimitedRole: req.user.role === 'ADMIN',
+      dateStr,
+      activeKnowledgeCount: knowledgeCount,
+      includePlatformContext: siaCfg.includePlatformContext,
+      activeChallenge: platformContext?.activeInstance
+        ? {
+            slug: platformContext.activeInstance.challengeSlug,
+            name: platformContext.activeInstance.challengeName,
+            category: platformContext.activeInstance.category,
+            difficulty: platformContext.activeInstance.difficulty,
+          }
+        : null,
+      accessibleChallenges: (platformContext?.accessibleChallenges || []).map((c) => ({
+        slug: c.slug,
+        name: c.name,
+        category: c.category,
+        difficulty: c.difficulty,
+        isSolved: c.isSolved,
+      })),
+    });
+  } catch (err: any) {
+    console.error('[SiaController] getMySiaStatus error:', err);
+    res.status(500).json({ error: 'Dështoi ngarkimi i gjendjes së Sia AI.' });
+  }
+};
+
+export const listMyConversations = async (req: Request, res: Response): Promise<void> => {
+  if (!req.user) {
+    res.status(401).json({ error: 'Not authenticated' });
+    return;
+  }
+
+  try {
+    const conversations = await prisma.siaConversation.findMany({
+      where: { userId: req.user.id },
+      orderBy: { updatedAt: 'desc' },
+      take: 30,
+      include: {
+        _count: { select: { messages: true } },
+        messages: {
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+          select: { content: true, role: true, createdAt: true },
+        },
+      },
+    });
+
+    res.status(200).json(
+      conversations.map((c) => ({
+        id: c.id,
+        title: c.title,
+        challengeSlug: c.challengeSlug,
+        challengeName: c.challengeName,
+        messagesCount: c._count.messages,
+        lastMessagePreview: c.messages[0]?.content.slice(0, 120) || '',
+        createdAt: c.createdAt,
+        updatedAt: c.updatedAt,
+      }))
+    );
+  } catch (err: any) {
+    console.error('[SiaController] listMyConversations error:', err);
+    res.status(500).json({ error: 'Failed to load conversations' });
+  }
+};
+
+export const getMyConversationMessages = async (req: Request, res: Response): Promise<void> => {
+  if (!req.user) {
+    res.status(401).json({ error: 'Not authenticated' });
+    return;
+  }
+
+  const { id } = req.params;
+  try {
+    const conv = await prisma.siaConversation.findUnique({
+      where: { id },
+      include: {
+        messages: {
+          orderBy: { createdAt: 'asc' },
+          take: 100,
+        },
+      },
+    });
+
+    if (!conv || (conv.userId !== req.user.id && req.user.role !== 'ADMIN')) {
+      res.status(404).json({ error: 'Biseda nuk u gjet.' });
+      return;
+    }
+
+    res.status(200).json({
+      conversation: {
+        id: conv.id,
+        title: conv.title,
+        challengeSlug: conv.challengeSlug,
+        challengeName: conv.challengeName,
+        createdAt: conv.createdAt,
+        updatedAt: conv.updatedAt,
+      },
+      messages: conv.messages,
+    });
+  } catch (err: any) {
+    console.error('[SiaController] getMyConversationMessages error:', err);
+    res.status(500).json({ error: 'Failed to load conversation messages' });
+  }
+};
+
+export const deleteMyConversation = async (req: Request, res: Response): Promise<void> => {
+  if (!req.user) {
+    res.status(401).json({ error: 'Not authenticated' });
+    return;
+  }
+
+  const { id } = req.params;
+  try {
+    const conv = await prisma.siaConversation.findUnique({ where: { id } });
+    if (!conv || (conv.userId !== req.user.id && req.user.role !== 'ADMIN')) {
+      res.status(404).json({ error: 'Biseda nuk u gjet.' });
+      return;
+    }
+
+    await prisma.siaConversation.delete({ where: { id } });
+    res.status(200).json({ success: true });
+  } catch (err: any) {
+    console.error('[SiaController] deleteMyConversation error:', err);
+    res.status(500).json({ error: 'Failed to delete conversation' });
+  }
+};
+
+export const sendChatMessage = async (req: Request, res: Response): Promise<void> => {
+  if (!req.user) {
+    res.status(401).json({ error: 'Not authenticated' });
+    return;
+  }
+
+  const rawMessage = String(req.body?.message || '').trim();
+  const conversationId = req.body?.conversationId ? String(req.body.conversationId).trim() : null;
+  const focusChallengeSlug = normalizeChallengeSlug(req.body?.challengeSlug);
+
+  if (!rawMessage || rawMessage.length < 2) {
+    res.status(400).json({ error: 'Ju lutem shkruani një pyetje (minimumi 2 karaktere).' });
+    return;
+  }
+  if (rawMessage.length > 2000) {
+    res.status(400).json({ error: 'Mesazhi është shumë i gjatë (maksimumi 2000 karaktere).' });
+    return;
+  }
+
+  try {
+    const siaCfg = await ensureSiaConfig();
+    if (!siaCfg.isEnabled && req.user.role !== 'ADMIN') {
+      res.status(503).json({ error: 'Asistentja Sia AI është e çaktivizuar përkohësisht nga Administratori.' });
+      return;
+    }
+
+    if (!isCloudflareConfigured()) {
+      res.status(503).json({
+        error:
+          'Sia AI nuk ka ende kredencialet e Cloudflare (CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN). Kontaktoni administratorin.',
+      });
+      return;
+    }
+
+    const usageBefore = await getUserDailyUsage(req.user.id, siaCfg.dailyLimitPerUser);
+    if (req.user.role !== 'ADMIN' && usageBefore.usedToday >= siaCfg.dailyLimitPerUser) {
+      res.status(429).json({
+        error: `Keni arritur limitin ditor prej ${siaCfg.dailyLimitPerUser} mesazhesh me Sia AI për sot. Limiti rifreskohet nesër në mesnatë.`,
+        dailyLimit: siaCfg.dailyLimitPerUser,
+        usedToday: usageBefore.usedToday,
+        remainingToday: 0,
+      });
+      return;
+    }
+
+    let conversation = conversationId
+      ? await prisma.siaConversation.findUnique({
+          where: { id: conversationId },
+          include: {
+            messages: {
+              orderBy: { createdAt: 'desc' },
+              take: 10,
+            },
+          },
+        })
+      : null;
+
+    if (conversationId && (!conversation || conversation.userId !== req.user.id)) {
+      res.status(404).json({ error: 'Biseda nuk u gjet.' });
+      return;
+    }
+
+    const [knowledgeItems, platformContext] = await Promise.all([
+      prisma.siaKnowledge.findMany({ where: { isEnabled: true } }),
+      siaCfg.includePlatformContext
+        ? coreBackendClient.getStudentContext(req.user.id)
+        : Promise.resolve(null),
+    ]);
+
+    const resolvedSlug =
+      focusChallengeSlug ||
+      conversation?.challengeSlug ||
+      platformContext?.activeInstance?.challengeSlug ||
+      null;
+
+    const matchedChallengeName =
+      resolvedSlug
+        ? platformContext?.activeInstance?.challengeSlug === resolvedSlug
+          ? platformContext.activeInstance.challengeName
+          : platformContext?.accessibleChallenges?.find((c) => c.slug === resolvedSlug)?.name ?? null
+        : null;
+
+    const { systemPrompt, usedKnowledge } = buildSiaSystemPrompt({
+      siaConfig: siaCfg,
+      knowledgeItems,
+      userMessage: rawMessage,
+      focusChallengeSlug: resolvedSlug,
+      platformContext,
+    });
+
+    const historyTurns = (conversation?.messages || [])
+      .slice()
+      .reverse()
+      .map((m) => ({
+        role: m.role === SiaMessageRole.ASSISTANT ? ('assistant' as const) : ('user' as const),
+        content: m.content,
+      }));
+
+    const aiRes = await callCloudflareChatCompletion({
+      model: siaCfg.cloudflareModel,
+      systemPrompt,
+      history: historyTurns,
+      userMessage: rawMessage,
+      temperature: siaCfg.temperature,
+      maxTokens: siaCfg.maxTokens,
+    });
+
+    if (!aiRes.ok) {
+      res.status(502).json({
+        error: aiRes.reply,
+        details: aiRes.error,
+      });
+      return;
+    }
+
+    const saved = await prisma.$transaction(async (tx) => {
+      let convRecord = conversation;
+      if (!convRecord) {
+        const autoTitle =
+          rawMessage.length > 52 ? `${rawMessage.slice(0, 49).trim()}...` : rawMessage;
+        convRecord = await tx.siaConversation.create({
+          data: {
+            userId: req.user!.id,
+            username: req.user!.username,
+            displayName: req.user!.displayName || req.user!.username,
+            title: autoTitle,
+            challengeSlug: resolvedSlug,
+            challengeName: matchedChallengeName,
+          },
+          include: { messages: true },
+        });
+      } else if (resolvedSlug && !convRecord.challengeSlug) {
+        await tx.siaConversation.update({
+          where: { id: convRecord.id },
+          data: {
+            challengeSlug: resolvedSlug,
+            challengeName: matchedChallengeName,
+          },
+        });
+      } else {
+        await tx.siaConversation.update({
+          where: { id: convRecord.id },
+          data: { updatedAt: new Date() },
+        });
+      }
+
+      const userMsg = await tx.siaMessage.create({
+        data: {
+          conversationId: convRecord.id,
+          userId: req.user!.id,
+          role: SiaMessageRole.USER,
+          content: rawMessage,
+          isAdminTest: false,
+        },
+      });
+
+      const assistantMsg = await tx.siaMessage.create({
+        data: {
+          conversationId: convRecord.id,
+          userId: req.user!.id,
+          role: SiaMessageRole.ASSISTANT,
+          content: aiRes.reply,
+          modelUsed: aiRes.modelUsed,
+          knowledgeUsed: usedKnowledge as unknown as Prisma.InputJsonValue,
+          isAdminTest: false,
+        },
+      });
+
+      return { conversationId: convRecord.id, userMsg, assistantMsg };
+    });
+
+    const newUsed = req.user.role === 'ADMIN' ? usageBefore.usedToday : usageBefore.usedToday + 1;
+    const newRemaining =
+      req.user.role === 'ADMIN'
+        ? siaCfg.dailyLimitPerUser
+        : Math.max(0, siaCfg.dailyLimitPerUser - newUsed);
+
+    res.status(200).json({
+      conversationId: saved.conversationId,
+      userMessage: saved.userMsg,
+      assistantMessage: saved.assistantMsg,
+      usedToday: newUsed,
+      dailyLimit: siaCfg.dailyLimitPerUser,
+      remainingToday: newRemaining,
+      knowledgeTitles: usedKnowledge.map((k) => k.title),
+    });
+  } catch (err: any) {
+    console.error('[SiaController] sendChatMessage error:', err);
+    res.status(500).json({ error: 'Gabim i brendshëm gjatë bisedës me Sia AI.' });
+  }
+};
