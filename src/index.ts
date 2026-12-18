@@ -35,7 +35,15 @@ app.get('/health', (_req, res) => {
   });
 });
 
-app.use('/api/sia', siaRoutes);
+app.use(
+  '/api/sia',
+  (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    next();
+  },
+  siaRoutes
+);
 app.use('/api/internal/sia', internalRoutes);
 
 app.use((_req, res) => {

@@ -15,6 +15,7 @@ import {
   importAdminKnowledgeFile,
   listAdminKnowledge,
   runAdminSandboxChat,
+  seedAdminDefaultKnowledge,
   testAdminCloudflareConnection,
   updateAdminKnowledge,
   updateAdminSiaConfig,
@@ -35,6 +36,7 @@ router.put('/admin/config', authenticate, requireAdmin, updateAdminSiaConfig);
 router.post('/admin/test-connection', authenticate, requireAdmin, testAdminCloudflareConnection);
 router.post('/admin/test-chat', authenticate, requireAdmin, runAdminSandboxChat);
 router.get('/admin/knowledge', authenticate, requireAdmin, listAdminKnowledge);
+router.post('/admin/knowledge/seed-defaults', authenticate, requireAdmin, seedAdminDefaultKnowledge);
 router.post('/admin/knowledge', authenticate, requireAdmin, createAdminKnowledge);
 router.post('/admin/knowledge/import-file', authenticate, requireAdmin, importAdminKnowledgeFile);
 router.put('/admin/knowledge/:id', authenticate, requireAdmin, updateAdminKnowledge);

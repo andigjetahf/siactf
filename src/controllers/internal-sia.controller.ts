@@ -73,7 +73,7 @@ export const restoreSiaBackup = async (req: Request, res: Response): Promise<voi
               roleTitle: String(cfg.roleTitle || 'Asistente Edukative e CyberRange Academy'),
               behaviorPrompt: String(cfg.behaviorPrompt || ''),
               rulesPrompt: String(cfg.rulesPrompt || ''),
-              cloudflareModel: String(cfg.cloudflareModel || '@cf/meta/llama-3.1-8b-instruct'),
+              cloudflareModel: String(cfg.cloudflareModel || '@cf/meta/llama-3.1-8b-instruct-fast'),
               temperature: Number(cfg.temperature ?? 0.35),
               maxTokens: Number(cfg.maxTokens ?? 700),
               dailyLimitPerUser: Number(cfg.dailyLimitPerUser ?? 10),
@@ -86,7 +86,7 @@ export const restoreSiaBackup = async (req: Request, res: Response): Promise<voi
               roleTitle: String(cfg.roleTitle || 'Asistente Edukative e CyberRange Academy'),
               behaviorPrompt: String(cfg.behaviorPrompt || ''),
               rulesPrompt: String(cfg.rulesPrompt || ''),
-              cloudflareModel: String(cfg.cloudflareModel || '@cf/meta/llama-3.1-8b-instruct'),
+              cloudflareModel: String(cfg.cloudflareModel || '@cf/meta/llama-3.1-8b-instruct-fast'),
               temperature: Number(cfg.temperature ?? 0.35),
               maxTokens: Number(cfg.maxTokens ?? 700),
               dailyLimitPerUser: Number(cfg.dailyLimitPerUser ?? 10),
@@ -195,5 +195,113 @@ export const restoreSiaBackup = async (req: Request, res: Response): Promise<voi
   } catch (err: any) {
     console.error('[SiaInternalController] restoreSiaBackup error:', err);
     res.status(500).json({ error: 'Failed to restore Sia backup' });
+  }
+};
+
+export const syncChallengeUpdated = async (req: Request, res: Response): Promise<void> => {
+  const oldSlug = String(req.body?.oldSlug || '').trim().toLowerCase();
+  const newSlug = String(req.body?.newSlug || '').trim().toLowerCase();
+  const newName = String(req.body?.newName || '').trim();
+
+  if (!oldSlug || !newSlug) {
+    res.status(400).json({ error: 'oldSlug and newSlug are required' });
+    return;
+  }
+
+  try {
+    const { knowledgeUpdated, conversationsUpdated } = await prisma.$transaction(async (tx) => {
+      let kbCount = 0;
+      if (oldSlug !== newSlug) {
+        const kbRes = await tx.siaKnowledge.updateMany({
+          where: { challengeSlug: oldSlug },
+          data: { challengeSlug: newSlug },
+        });
+        kbCount = kbRes.count;
+      }
+
+      const convRes = await tx.siaConversation.updateMany({
+        where: { challengeSlug: oldSlug },
+        data: {
+          challengeSlug: newSlug,
+          ...(newName ? { challengeName: newName } : {}),
+        },
+      });
+
+      return {
+        knowledgeUpdated: kbCount,
+        conversationsUpdated: convRes.count,
+      };
+    });
+
+    res.status(200).json({
+      success: true,
+      knowledgeUpdated,
+      conversationsUpdated,
+    });
+  } catch (err: any) {
+    console.error('[SiaInternalController] syncChallengeUpdated error:', err);
+    res.status(500).json({ error: 'Failed to sync challenge update' });
+  }
+};
+
+export const syncChallengeDeleted = async (req: Request, res: Response): Promise<void> => {
+  const rawSlugs = Array.isArray(req.body?.slugs) ? req.body.slugs : [];
+  const singleSlug = String(req.body?.slug || '').trim().toLowerCase();
+  const slugs = Array.from(
+    new Set(
+      [...rawSlugs, ...(singleSlug ? [singleSlug] : [])]
+        .map((s) => String(s || '').trim().toLowerCase())
+        .filter(Boolean)
+    )
+  );
+
+  if (slugs.length === 0) {
+    res.status(400).json({ error: 'slug or slugs is required' });
+    return;
+  }
+
+  try {
+    const [kbResult, convResult] = await prisma.$transaction([
+      prisma.siaKnowledge.updateMany({
+        where: { challengeSlug: { in: slugs } },
+        data: { isEnabled: false, challengeSlug: null },
+      }),
+      prisma.siaConversation.updateMany({
+        where: { challengeSlug: { in: slugs } },
+        data: { challengeSlug: null },
+      }),
+    ]);
+
+    res.status(200).json({
+      success: true,
+      slugsProcessed: slugs.length,
+      knowledgeDisabled: kbResult.count,
+      conversationsUpdated: convResult.count,
+    });
+  } catch (err: any) {
+    console.error('[SiaInternalController] syncChallengeDeleted error:', err);
+    res.status(500).json({ error: 'Failed to sync challenge deletion' });
+  }
+};
+
+export const syncUserDeleted = async (req: Request, res: Response): Promise<void> => {
+  const userId = String(req.body?.userId || '').trim();
+  if (!userId) {
+    res.status(400).json({ error: 'userId is required' });
+    return;
+  }
+
+  try {
+    const result = await prisma.siaConversation.deleteMany({
+      where: { userId },
+    });
+
+    res.status(200).json({
+      success: true,
+      conversationsDeleted: result.count,
+    });
+  } catch (err: any) {
+    console.error('[SiaInternalController] syncUserDeleted error:', err);
+    res.status(500).json({ error: 'Failed to sync user deletion' });
   }
 };

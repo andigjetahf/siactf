@@ -64,29 +64,33 @@ export const requireAdmin = async (
     return;
   }
 
-  try {
-    const coreUsers = await coreBackendClient.getUsersSnapshot(2500).catch(() => null);
-    if (coreUsers) {
-      const matched = coreUsers.find((u) => u.id === req.user!.id);
-      if (matched) {
-        if (matched.role !== 'ADMIN') {
-          res.status(403).json({ error: 'Forbidden: Admin access required' });
-          return;
-        }
-        req.user.role = 'ADMIN';
-        next();
-        return;
-      }
-    }
-  } catch {
-    // Fallback to verified JWT claim when core-backend snapshot is temporarily unreachable
-  }
-
   if (req.user.role !== 'ADMIN') {
     res.status(403).json({ error: 'Forbidden: Admin access required' });
     return;
   }
-  next();
+
+  if (!config.siaInternalSecret) {
+    res.status(503).json({
+      error: 'Admin verification unavailable: SIA_INTERNAL_SECRET is not configured',
+    });
+    return;
+  }
+
+  try {
+    const coreUsers = await coreBackendClient.getUsersSnapshot(2500);
+    const matched = coreUsers.find((u) => u.id === req.user!.id);
+    if (!matched || matched.role !== 'ADMIN') {
+      res.status(403).json({ error: 'Forbidden: Admin access required' });
+      return;
+    }
+    req.user.role = 'ADMIN';
+    next();
+  } catch (err: any) {
+    console.error('[SiaAuth] Fail-closed requireAdmin verification error:', err?.message || err);
+    res.status(503).json({
+      error: 'Admin verification unavailable: unable to confirm role with Core-Backend',
+    });
+  }
 };
 
 export const requireNotInMaintenance = async (
@@ -103,6 +107,17 @@ export const requireNotInMaintenance = async (
   if (req.user?.role === 'ADMIN' || req.user?.isTester) {
     next();
     return;
+  }
+
+  if (req.user?.id) {
+    const coreUsers = await coreBackendClient.getUsersSnapshot(2000).catch(() => null);
+    const matched = coreUsers?.find((u) => u.id === req.user!.id);
+    if (matched && (matched.role === 'ADMIN' || matched.isTester)) {
+      req.user.role = matched.role;
+      req.user.isTester = Boolean(matched.isTester);
+      next();
+      return;
+    }
   }
 
   res.status(503).json({

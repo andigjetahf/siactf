@@ -1,7 +1,13 @@
 import { NextFunction, Request, Response, Router } from 'express';
 import { timingSafeEqual } from 'node:crypto';
 import { config } from '../config';
-import { exportSiaBackup, restoreSiaBackup } from '../controllers/internal-sia.controller';
+import {
+  exportSiaBackup,
+  restoreSiaBackup,
+  syncChallengeDeleted,
+  syncChallengeUpdated,
+  syncUserDeleted,
+} from '../controllers/internal-sia.controller';
 
 const router = Router();
 
@@ -30,5 +36,8 @@ router.use((req: Request, res: Response, next: NextFunction) => {
 
 router.get('/export', exportSiaBackup);
 router.post('/restore', restoreSiaBackup);
+router.post('/sync/challenge-updated', syncChallengeUpdated);
+router.post('/sync/challenge-deleted', syncChallengeDeleted);
+router.post('/sync/user-deleted', syncUserDeleted);
 
 export default router;

@@ -1,5 +1,6 @@
 generator client {
-  provider = "prisma-client-js"
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
 }
 
 datasource db {
@@ -24,7 +25,7 @@ model SiaConfig {
   roleTitle              String   @default("Asistente Edukative e CyberRange") @map("role_title")
   behaviorPrompt         String   @map("behavior_prompt") @db.Text
   rulesPrompt            String   @map("rules_prompt") @db.Text
-  cloudflareModel        String   @default("@cf/meta/llama-3.1-8b-instruct") @map("cloudflare_model")
+  cloudflareModel        String   @default("@cf/meta/llama-3.1-8b-instruct-fast") @map("cloudflare_model")
   temperature            Float    @default(0.35)
   maxTokens              Int      @default(700) @map("max_tokens")
   dailyLimitPerUser      Int      @default(10) @map("daily_limit_per_user")

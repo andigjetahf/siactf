@@ -11,9 +11,21 @@ import {
   isCloudflareConfigured,
 } from '../services/cloudflare-ai.service';
 
-async function getUserDailyUsage(userId: string, dailyLimit: number) {
-  const { dateStr, startUtc, endUtc } = getLocalDayBounds();
-  const usedToday = await prisma.siaMessage.count({
+const IN_FLIGHT_CHAT_TTL_MS = 60_000;
+const activeChatRequestsByUser = new Map<string, { count: number; updatedAt: number }>();
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [uid, entry] of activeChatRequestsByUser.entries()) {
+    if (now - entry.updatedAt > IN_FLIGHT_CHAT_TTL_MS) {
+      activeChatRequestsByUser.delete(uid);
+    }
+  }
+}, IN_FLIGHT_CHAT_TTL_MS).unref();
+
+async function countUserMessagesToday(userId: string): Promise<number> {
+  const { startUtc, endUtc } = getLocalDayBounds();
+  return prisma.siaMessage.count({
     where: {
       userId,
       role: SiaMessageRole.USER,
@@ -24,8 +36,6 @@ async function getUserDailyUsage(userId: string, dailyLimit: number) {
       },
     },
   });
-  const remainingToday = Math.max(0, dailyLimit - usedToday);
-  return { dateStr, usedToday, remainingToday, dailyLimit };
 }
 
 export const getMySiaStatus = async (req: Request, res: Response): Promise<void> => {
@@ -37,7 +47,7 @@ export const getMySiaStatus = async (req: Request, res: Response): Promise<void>
   try {
     const [siaCfg, usedToday, platformContext, knowledgeCount] = await Promise.all([
       ensureSiaConfig(),
-      getUserDailyUsage(req.user.id, 10).then((r) => r.usedToday),
+      countUserMessagesToday(req.user.id),
       coreBackendClient.getStudentContext(req.user.id),
       prisma.siaKnowledge.count({ where: { isEnabled: true } }),
     ]);
@@ -192,6 +202,10 @@ export const sendChatMessage = async (req: Request, res: Response): Promise<void
 
   const rawMessage = String(req.body?.message || '').trim();
   const conversationId = req.body?.conversationId ? String(req.body.conversationId).trim() : null;
+  const hasExplicitChallengeSlug = Object.prototype.hasOwnProperty.call(
+    req.body || {},
+    'challengeSlug'
+  );
   const focusChallengeSlug = normalizeChallengeSlug(req.body?.challengeSlug);
 
   if (!rawMessage || rawMessage.length < 2) {
@@ -203,6 +217,22 @@ export const sendChatMessage = async (req: Request, res: Response): Promise<void
     return;
   }
 
+  const existingInFlight = activeChatRequestsByUser.get(req.user.id);
+  const inFlightBefore =
+    existingInFlight && Date.now() - existingInFlight.updatedAt <= IN_FLIGHT_CHAT_TTL_MS
+      ? existingInFlight.count
+      : 0;
+  if (req.user.role !== 'ADMIN' && inFlightBefore >= 1) {
+    res.status(429).json({
+      error: 'Ju lutem prisni derisa Sia të përfundojë përgjigjen për pyetjen tuaj aktuale.',
+    });
+    return;
+  }
+  activeChatRequestsByUser.set(req.user.id, {
+    count: inFlightBefore + 1,
+    updatedAt: Date.now(),
+  });
+
   try {
     const siaCfg = await ensureSiaConfig();
     if (!siaCfg.isEnabled && req.user.role !== 'ADMIN') {
@@ -212,18 +242,17 @@ export const sendChatMessage = async (req: Request, res: Response): Promise<void
 
     if (!isCloudflareConfigured()) {
       res.status(503).json({
-        error:
-          'Sia AI nuk ka ende kredencialet e Cloudflare (CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN). Kontaktoni administratorin.',
+        error: 'Sia AI nuk është aktivizuar ende nga administratori.',
       });
       return;
     }
 
-    const usageBefore = await getUserDailyUsage(req.user.id, siaCfg.dailyLimitPerUser);
-    if (req.user.role !== 'ADMIN' && usageBefore.usedToday >= siaCfg.dailyLimitPerUser) {
+    const usedTodayBefore = await countUserMessagesToday(req.user.id);
+    if (req.user.role !== 'ADMIN' && usedTodayBefore >= siaCfg.dailyLimitPerUser) {
       res.status(429).json({
         error: `Keni arritur limitin ditor prej ${siaCfg.dailyLimitPerUser} mesazhesh me Sia AI për sot. Limiti rifreskohet nesër në mesnatë.`,
         dailyLimit: siaCfg.dailyLimitPerUser,
-        usedToday: usageBefore.usedToday,
+        usedToday: usedTodayBefore,
         remainingToday: 0,
       });
       return;
@@ -253,11 +282,9 @@ export const sendChatMessage = async (req: Request, res: Response): Promise<void
         : Promise.resolve(null),
     ]);
 
-    const resolvedSlug =
-      focusChallengeSlug ||
-      conversation?.challengeSlug ||
-      platformContext?.activeInstance?.challengeSlug ||
-      null;
+    const resolvedSlug = hasExplicitChallengeSlug
+      ? focusChallengeSlug
+      : conversation?.challengeSlug || platformContext?.activeInstance?.challengeSlug || null;
 
     const matchedChallengeName =
       resolvedSlug
@@ -292,7 +319,7 @@ export const sendChatMessage = async (req: Request, res: Response): Promise<void
     });
 
     if (!aiRes.ok) {
-      res.status(502).json({
+      res.status(503).json({
         error: aiRes.reply,
         details: aiRes.error,
       });
@@ -315,7 +342,10 @@ export const sendChatMessage = async (req: Request, res: Response): Promise<void
           },
           include: { messages: true },
         });
-      } else if (resolvedSlug && !convRecord.challengeSlug) {
+      } else if (
+        resolvedSlug !== convRecord.challengeSlug ||
+        matchedChallengeName !== convRecord.challengeName
+      ) {
         await tx.siaConversation.update({
           where: { id: convRecord.id },
           data: {
@@ -355,7 +385,7 @@ export const sendChatMessage = async (req: Request, res: Response): Promise<void
       return { conversationId: convRecord.id, userMsg, assistantMsg };
     });
 
-    const newUsed = req.user.role === 'ADMIN' ? usageBefore.usedToday : usageBefore.usedToday + 1;
+    const newUsed = req.user.role === 'ADMIN' ? usedTodayBefore : usedTodayBefore + 1;
     const newRemaining =
       req.user.role === 'ADMIN'
         ? siaCfg.dailyLimitPerUser
@@ -373,5 +403,15 @@ export const sendChatMessage = async (req: Request, res: Response): Promise<void
   } catch (err: any) {
     console.error('[SiaController] sendChatMessage error:', err);
     res.status(500).json({ error: 'Gabim i brendshëm gjatë bisedës me Sia AI.' });
+  } finally {
+    const current = activeChatRequestsByUser.get(req.user.id);
+    if (!current || current.count <= 1) {
+      activeChatRequestsByUser.delete(req.user.id);
+    } else {
+      activeChatRequestsByUser.set(req.user.id, {
+        count: current.count - 1,
+        updatedAt: Date.now(),
+      });
+    }
   }
 };

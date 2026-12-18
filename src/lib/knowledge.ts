@@ -90,6 +90,123 @@ export function extractSearchTokens(text: string): string[] {
   return Array.from(new Set(tokens)).slice(0, 30);
 }
 
+function splitTextIntoChunks(text: string, chunkSize = 750): string[] {
+  if (text.length <= chunkSize) return [text];
+
+  const paragraphs = text.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+  const chunks: string[] = [];
+  let current = '';
+
+  const flushCurrent = () => {
+    if (current.trim()) {
+      chunks.push(current.trim());
+      current = '';
+    }
+  };
+
+  for (const para of paragraphs) {
+    if (para.length > chunkSize) {
+      flushCurrent();
+      let offset = 0;
+      while (offset < para.length) {
+        let end = Math.min(para.length, offset + chunkSize);
+        if (end < para.length) {
+          const lastBreak = Math.max(para.lastIndexOf('\n', end), para.lastIndexOf('. ', end));
+          if (lastBreak > offset + Math.floor(chunkSize * 0.4)) {
+            end = lastBreak + 1;
+          }
+        }
+        chunks.push(para.slice(offset, end).trim());
+        if (end >= para.length) break;
+        offset = Math.max(offset + 1, end - 80);
+      }
+      continue;
+    }
+
+    if (!current) {
+      current = para;
+    } else if (current.length + 2 + para.length <= chunkSize) {
+      current = `${current}\n\n${para}`;
+    } else {
+      flushCurrent();
+      current = para;
+    }
+  }
+  flushCurrent();
+  return chunks.length > 0 ? chunks : [text.slice(0, chunkSize)];
+}
+
+/**
+ * Picks the most relevant section(s) from a long knowledge article/PDF so content
+ * on later pages is not silently truncated after the first 1,800 characters.
+ */
+function extractRelevantExcerpt(
+  cleanBody: string,
+  tokens: string[],
+  maxExcerptChars: number
+): string {
+  if (cleanBody.length <= maxExcerptChars) {
+    return cleanBody;
+  }
+
+  const chunks = splitTextIntoChunks(cleanBody, 750);
+  if (chunks.length <= 1 || tokens.length === 0) {
+    return `${cleanBody.slice(0, maxExcerptChars - 3)}...`;
+  }
+
+  const scoredChunks = chunks.map((chunk, idx) => {
+    const norm = chunk.toLowerCase();
+    let hits = 0;
+    for (const tok of tokens) {
+      if (norm.includes(tok)) hits += 1;
+    }
+    return { idx, chunk, hits };
+  });
+
+  scoredChunks.sort((a, b) => b.hits - a.hits || a.idx - b.idx);
+
+  if (scoredChunks[0].hits === 0) {
+    return `${cleanBody.slice(0, maxExcerptChars - 3)}...`;
+  }
+
+  const chosen: Array<{ idx: number; chunk: string }> = [];
+  let used = 0;
+  for (const candidate of scoredChunks) {
+    if (candidate.hits === 0 && chosen.length > 0) break;
+    const addedLen = candidate.chunk.length + (chosen.length > 0 ? 7 : 0);
+    if (used + addedLen > maxExcerptChars) {
+      if (chosen.length === 0) {
+        chosen.push({
+          idx: candidate.idx,
+          chunk: `${candidate.chunk.slice(0, maxExcerptChars - 3)}...`,
+        });
+      }
+      continue;
+    }
+    chosen.push({ idx: candidate.idx, chunk: candidate.chunk });
+    used += addedLen;
+    if (chosen.length >= 2) break;
+  }
+
+  chosen.sort((a, b) => a.idx - b.idx);
+  const parts: string[] = [];
+  if (chosen[0].idx > 0) {
+    parts.push('...');
+  }
+  for (let i = 0; i < chosen.length; i += 1) {
+    if (i > 0 && chosen[i].idx > chosen[i - 1].idx + 1) {
+      parts.push('...');
+    }
+    parts.push(chosen[i].chunk);
+  }
+  const hasTrailing = chosen[chosen.length - 1].idx < chunks.length - 1;
+  if (hasTrailing) {
+    parts.push('...');
+  }
+
+  return parts.join('\n').slice(0, maxExcerptChars);
+}
+
 /**
  * Selects the most relevant enabled Knowledge articles without overflowing the AI context budget.
  * Challenge-scoped articles take highest priority when the user is working on or asks about that challenge.
@@ -167,11 +284,8 @@ export function selectRelevantKnowledge(params: {
     if (remaining < 180) break;
 
     const cleanBody = item.content.trim();
-    const sliceLimit = Math.min(cleanBody.length, remaining, 1800);
-    const excerpt =
-      sliceLimit < cleanBody.length
-        ? `${cleanBody.slice(0, sliceLimit - 3)}...`
-        : cleanBody;
+    const maxExcerptChars = Math.min(remaining, 1800);
+    const excerpt = extractRelevantExcerpt(cleanBody, tokens, maxExcerptChars);
 
     usedChars += excerpt.length + item.title.length + 40;
     selected.push({
