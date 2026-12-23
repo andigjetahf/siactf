@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import { SiaKnowledgeSource, SiaMessageRole } from '@prisma/client';
+import { isAllowedCloudflareModel, normalizeCloudflareModel } from '../config';
 import { prisma } from '../lib/prisma';
 import { getLocalDayBounds } from '../lib/timezone';
 import {
@@ -9,6 +10,7 @@ import {
   sanitizeTextInput,
 } from '../lib/knowledge';
 import { coreBackendClient } from '../services/core-backend-client';
+import { fetchRelevantLessonsForSia } from '../services/lessons-client';
 import {
   buildSiaSystemPrompt,
   callCloudflareChatCompletion,
@@ -17,6 +19,8 @@ import {
   ensureSiaConfig,
   isCloudflareConfigured,
   RECOMMENDED_CLOUDFLARE_MODELS,
+  seedStarterPlatformKnowledge,
+  SIA_BEHAVIOR_PRESETS,
   testCloudflareAiConnection,
 } from '../services/cloudflare-ai.service';
 
@@ -31,6 +35,7 @@ export const getAdminSiaConfig = async (_req: Request, res: Response): Promise<v
       config: siaCfg,
       cloudflareConfigured: isCloudflareConfigured(),
       recommendedModels: RECOMMENDED_CLOUDFLARE_MODELS,
+      behaviorPresets: SIA_BEHAVIOR_PRESETS,
       knowledgeCategories: KNOWLEDGE_CATEGORIES,
       availableChallenges: catalog.map((c) => ({
         slug: c.slug,
@@ -81,10 +86,21 @@ export const updateAdminSiaConfig = async (req: Request, res: Response): Promise
       body.rulesPrompt !== undefined
         ? sanitizeTextInput(body.rulesPrompt, 4000) || current.rulesPrompt
         : current.rulesPrompt;
-    const cloudflareModel =
+    const rawRequestedModel =
       body.cloudflareModel !== undefined
         ? sanitizeTextInput(body.cloudflareModel, 140) || current.cloudflareModel
         : current.cloudflareModel;
+    if (body.cloudflareModel !== undefined && !isAllowedCloudflareModel(rawRequestedModel)) {
+      res.status(400).json({
+        error: 'Modeli AI i zgjedhur nuk është në listën e modeleve të lejuara.',
+      });
+      return;
+    }
+    // Auto-migrate deprecated Cloudflare Workers AI model IDs to an active equivalent before persisting
+    const cloudflareModel = normalizeCloudflareModel(rawRequestedModel);
+    const modelWasNormalized =
+      body.cloudflareModel !== undefined &&
+      rawRequestedModel.trim().toLowerCase() !== cloudflareModel.trim().toLowerCase();
 
     const temperature =
       body.temperature !== undefined && Number.isFinite(Number(body.temperature))
@@ -121,8 +137,11 @@ export const updateAdminSiaConfig = async (req: Request, res: Response): Promise
 
     res.status(200).json({
       success: true,
-      message: 'Konfigurimi i rolit dhe sjelljes së Sia AI u ruajt me sukses.',
+      message: modelWasNormalized
+        ? `Cilësimet u ruajtën. Modeli i zgjedhur ishte i vjetruar dhe u kalua automatikisht te profili aktiv (${cloudflareModel}).`
+        : 'Cilësimet e Sia AI u ruajtën me sukses.',
       config: updated,
+      modelWasNormalized,
     });
   } catch (err: any) {
     console.error('[SiaAdminController] updateAdminSiaConfig error:', err);
@@ -133,12 +152,18 @@ export const updateAdminSiaConfig = async (req: Request, res: Response): Promise
 export const testAdminCloudflareConnection = async (req: Request, res: Response): Promise<void> => {
   try {
     const cfg = await ensureSiaConfig();
-    const model = req.body?.model ? String(req.body.model).trim() : cfg.cloudflareModel;
+    if (req.body?.model !== undefined && req.body?.model !== '' && !isAllowedCloudflareModel(String(req.body.model))) {
+      res.status(400).json({ error: 'Modeli AI i zgjedhur nuk është në listën e modeleve të lejuara.' });
+      return;
+    }
+    const model = normalizeCloudflareModel(
+      req.body?.model ? String(req.body.model).trim() : cfg.cloudflareModel
+    );
     const result = await testCloudflareAiConnection(model);
-    res.status(result.connected ? 200 : 502).json(result);
+    res.status(200).json(result);
   } catch (err: any) {
     console.error('[SiaAdminController] testAdminCloudflareConnection error:', err);
-    res.status(500).json({ error: 'Dështoi testimi i lidhjes me Cloudflare.' });
+    res.status(500).json({ error: 'Dështoi testimi i lidhjes me motorin AI.' });
   }
 };
 
@@ -151,6 +176,8 @@ export const runAdminSandboxChat = async (req: Request, res: Response): Promise<
   const message = sanitizeTextInput(req.body?.message, 2000);
   const focusChallengeSlug = normalizeChallengeSlug(req.body?.challengeSlug);
   const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+  const rawOverrides =
+    req.body?.overrides && typeof req.body.overrides === 'object' ? req.body.overrides : null;
 
   if (!message || message.length < 2) {
     res.status(400).json({ error: 'Shkruani një mesazh testues (min. 2 karaktere).' });
@@ -164,12 +191,69 @@ export const runAdminSandboxChat = async (req: Request, res: Response): Promise<
       coreBackendClient.getStudentContext(req.user.id),
     ]);
 
+    const effectiveCfg = {
+      ...siaCfg,
+      botName:
+        rawOverrides?.botName !== undefined
+          ? sanitizeTextInput(rawOverrides.botName, 60) || siaCfg.botName
+          : siaCfg.botName,
+      roleTitle:
+        rawOverrides?.roleTitle !== undefined
+          ? sanitizeTextInput(rawOverrides.roleTitle, 140) || siaCfg.roleTitle
+          : siaCfg.roleTitle,
+      behaviorPrompt:
+        rawOverrides?.behaviorPrompt !== undefined
+          ? sanitizeTextInput(rawOverrides.behaviorPrompt, 4000) || siaCfg.behaviorPrompt
+          : siaCfg.behaviorPrompt,
+      rulesPrompt:
+        rawOverrides?.rulesPrompt !== undefined
+          ? sanitizeTextInput(rawOverrides.rulesPrompt, 4000) || siaCfg.rulesPrompt
+          : siaCfg.rulesPrompt,
+      cloudflareModel: (() => {
+        if (rawOverrides?.cloudflareModel === undefined) return siaCfg.cloudflareModel;
+        const requested = sanitizeTextInput(rawOverrides.cloudflareModel, 140);
+        return isAllowedCloudflareModel(requested)
+          ? normalizeCloudflareModel(requested)
+          : siaCfg.cloudflareModel;
+      })(),
+      temperature:
+        rawOverrides?.temperature !== undefined && Number.isFinite(Number(rawOverrides.temperature))
+          ? Math.min(1, Math.max(0, Number(rawOverrides.temperature)))
+          : siaCfg.temperature,
+      maxTokens:
+        rawOverrides?.maxTokens !== undefined && Number.isFinite(Number(rawOverrides.maxTokens))
+          ? Math.min(2048, Math.max(128, Math.floor(Number(rawOverrides.maxTokens))))
+          : siaCfg.maxTokens,
+      includePlatformContext:
+        typeof rawOverrides?.includePlatformContext === 'boolean'
+          ? rawOverrides.includePlatformContext
+          : siaCfg.includePlatformContext,
+    };
+
+    const matchedChallengeObj = focusChallengeSlug
+      ? platformContext?.activeInstance?.challengeSlug === focusChallengeSlug
+        ? { category: platformContext.activeInstance.category }
+        : platformContext?.accessibleChallenges?.find((c) => c.slug === focusChallengeSlug) ?? null
+      : null;
+
+    // Lidh kontekstin e mësimeve (Kurrikulë + Wiki Cornell + Tutorial 5W) edhe në Admin Sandbox.
+    const lessonExcerpts = await fetchRelevantLessonsForSia({
+      query: message,
+      challengeSlug: focusChallengeSlug,
+      category: matchedChallengeObj?.category ?? null,
+      level: platformContext?.user?.level ?? 'Legendary',
+      team: platformContext?.user?.team ?? null,
+      isAdmin: true,
+      isTester: Boolean(req.user.isTester),
+    });
+
     const { systemPrompt, usedKnowledge, contextSummary } = buildSiaSystemPrompt({
-      siaConfig: siaCfg,
+      siaConfig: effectiveCfg,
       knowledgeItems,
       userMessage: message,
       focusChallengeSlug,
       platformContext,
+      lessonExcerpts,
     });
 
     const history = rawHistory
@@ -187,22 +271,27 @@ export const runAdminSandboxChat = async (req: Request, res: Response): Promise<
       }));
 
     const result = await callCloudflareChatCompletion({
-      model: siaCfg.cloudflareModel,
+      model: effectiveCfg.cloudflareModel,
       systemPrompt,
       history,
       userMessage: message,
-      temperature: siaCfg.temperature,
-      maxTokens: siaCfg.maxTokens,
+      temperature: effectiveCfg.temperature,
+      maxTokens: effectiveCfg.maxTokens,
     });
 
     if (!result.ok) {
-      res.status(502).json({ error: result.reply, details: result.error });
+      res.status(503).json({ error: result.reply, details: result.error });
       return;
     }
 
     res.status(200).json({
       reply: result.reply,
       modelUsed: result.modelUsed,
+      appliedParams: {
+        model: effectiveCfg.cloudflareModel,
+        temperature: effectiveCfg.temperature,
+        maxTokens: effectiveCfg.maxTokens,
+      },
       usedKnowledge,
       contextSummary,
     });
@@ -379,6 +468,24 @@ export const deleteAdminKnowledge = async (req: Request, res: Response): Promise
   }
 };
 
+export const seedAdminDefaultKnowledge = async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const result = await seedStarterPlatformKnowledge();
+    const message =
+      result.addedCount > 0
+        ? `U shtuan ${result.addedCount} njohuri bazë të platformës (${result.skippedCount} ekzistonin tashmë).`
+        : 'Të gjitha njohuritë bazë të platformës ekzistojnë tashmë.';
+    res.status(200).json({
+      success: true,
+      ...result,
+      message,
+    });
+  } catch (err: any) {
+    console.error('[SiaAdminController] seedAdminDefaultKnowledge error:', err);
+    res.status(500).json({ error: 'Dështoi ngarkimi i njohurive bazë të platformës.' });
+  }
+};
+
 export const getAdminSiaStatsAndLogs = async (_req: Request, res: Response): Promise<void> => {
   try {
     const { dateStr, startUtc, endUtc } = getLocalDayBounds();
@@ -387,7 +494,7 @@ export const getAdminSiaStatsAndLogs = async (_req: Request, res: Response): Pro
         ensureSiaConfig(),
         prisma.siaKnowledge.count(),
         prisma.siaKnowledge.count({ where: { isEnabled: true } }),
-        prisma.siaConversation.count(),
+        prisma.siaConversation.count({ where: { deletedAt: null } }),
         prisma.siaMessage.count({
           where: {
             role: SiaMessageRole.USER,
@@ -396,6 +503,7 @@ export const getAdminSiaStatsAndLogs = async (_req: Request, res: Response): Pro
           },
         }),
         prisma.siaConversation.findMany({
+          where: { deletedAt: null },
           orderBy: { updatedAt: 'desc' },
           take: 40,
           include: {

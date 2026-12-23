@@ -20,6 +20,8 @@ export interface SanitizedChallengeInfo {
   description: string;
   connectionType: string;
   verificationType: string;
+  links?: Array<{ label: string; url: string }>;
+  manualInstructions?: string | null;
   isSolved: boolean;
 }
 
@@ -32,6 +34,8 @@ export interface SanitizedActiveInstanceInfo {
   description: string;
   connectionType: string;
   verificationType: string;
+  links?: Array<{ label: string; url: string }>;
+  manualInstructions?: string | null;
 }
 
 export interface StudentPlatformContext {
@@ -85,15 +89,47 @@ async function fetchCoreInternal<T>(
   }
 }
 
+const USERS_CACHE_TTL_MS = 10_000;
+const STATUS_CACHE_TTL_MS = 3_000;
+let cachedUsersSnapshot: { data: CoreUserSnapshot[]; expiresAt: number } | null = null;
+let inFlightUsersSnapshot: Promise<CoreUserSnapshot[]> | null = null;
+let cachedSystemStatus: {
+  data: { maintenanceEnabled: boolean; maintenanceMessage: string | null };
+  expiresAt: number;
+} | null = null;
+let lastKnownSystemStatus: {
+  maintenanceEnabled: boolean;
+  maintenanceMessage: string | null;
+} | null = null;
+
 export const coreBackendClient = {
-  async getUsersSnapshot(timeoutMs = 4000): Promise<CoreUserSnapshot[]> {
-    if (!config.siaInternalSecret) return [];
-    const res = await fetchCoreInternal<{ users: CoreUserSnapshot[] }>(
+  async getUsersSnapshot(timeoutMs = 4000, forceFresh = false): Promise<CoreUserSnapshot[]> {
+    if (!config.siaInternalSecret) {
+      throw new Error('SIA_INTERNAL_SECRET is not configured');
+    }
+    const now = Date.now();
+    if (!forceFresh && cachedUsersSnapshot && now < cachedUsersSnapshot.expiresAt) {
+      return cachedUsersSnapshot.data;
+    }
+    if (!forceFresh && inFlightUsersSnapshot) {
+      return inFlightUsersSnapshot;
+    }
+    const req = fetchCoreInternal<{ users: CoreUserSnapshot[] }>(
       '/api/internal/sia/users',
       {},
       timeoutMs
-    );
-    return Array.isArray(res.users) ? res.users : [];
+    ).then((res) => {
+      const list = Array.isArray(res.users) ? res.users : [];
+      cachedUsersSnapshot = { data: list, expiresAt: Date.now() + USERS_CACHE_TTL_MS };
+      return list;
+    });
+    if (!forceFresh) {
+      inFlightUsersSnapshot = req.finally(() => {
+        inFlightUsersSnapshot = null;
+      });
+      return inFlightUsersSnapshot;
+    }
+    return req;
   },
 
   async getStudentContext(userId: string, timeoutMs = 4500): Promise<StudentPlatformContext | null> {
@@ -127,6 +163,11 @@ export const coreBackendClient = {
     maintenanceEnabled: boolean;
     maintenanceMessage: string | null;
   }> {
+    const now = Date.now();
+    if (cachedSystemStatus && now < cachedSystemStatus.expiresAt) {
+      return cachedSystemStatus.data;
+    }
+
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -136,21 +177,30 @@ export const coreBackendClient = {
           signal: controller.signal,
         });
         if (!res.ok) {
-          return { maintenanceEnabled: false, maintenanceMessage: null };
+          return lastKnownSystemStatus ?? {
+            maintenanceEnabled: true,
+            maintenanceMessage: 'Platforma po verifikon gjendjen e mirëmbajtjes. Provoni përsëri pas pak.',
+          };
         }
         const data = (await res.json().catch(() => null)) as {
           maintenanceEnabled?: boolean;
           maintenanceMessage?: string | null;
         } | null;
-        return {
+        const result = {
           maintenanceEnabled: Boolean(data?.maintenanceEnabled),
           maintenanceMessage: data?.maintenanceMessage ?? null,
         };
+        cachedSystemStatus = { data: result, expiresAt: Date.now() + STATUS_CACHE_TTL_MS };
+        lastKnownSystemStatus = result;
+        return result;
       } finally {
         clearTimeout(timer);
       }
     } catch {
-      return { maintenanceEnabled: false, maintenanceMessage: null };
+      return lastKnownSystemStatus ?? {
+        maintenanceEnabled: true,
+        maintenanceMessage: 'Platforma po verifikon gjendjen e mirëmbajtjes. Provoni përsëri pas pak.',
+      };
     }
   },
 };

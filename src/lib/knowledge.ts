@@ -77,17 +77,137 @@ export function normalizeChallengeSlug(raw: unknown): string | null {
   return cleaned || null;
 }
 
-export function extractSearchTokens(text: string): string[] {
-  const cleaned = text
+export function normalizeForSearch(text: string): string {
+  return text
     .toLowerCase()
     .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9_-]+/g, ' ');
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+export function extractSearchTokens(text: string): string[] {
+  const cleaned = normalizeForSearch(text).replace(/[^a-z0-9_-]+/g, ' ');
   const tokens = cleaned
     .split(/\s+/)
     .map((t) => t.trim())
     .filter((t) => t.length >= 2 && !ALBANIAN_STOPWORDS.has(t));
   return Array.from(new Set(tokens)).slice(0, 30);
+}
+
+function splitTextIntoChunks(text: string, chunkSize = 750): string[] {
+  if (text.length <= chunkSize) return [text];
+
+  const paragraphs = text.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+  const chunks: string[] = [];
+  let current = '';
+
+  const flushCurrent = () => {
+    if (current.trim()) {
+      chunks.push(current.trim());
+      current = '';
+    }
+  };
+
+  for (const para of paragraphs) {
+    if (para.length > chunkSize) {
+      flushCurrent();
+      let offset = 0;
+      while (offset < para.length) {
+        let end = Math.min(para.length, offset + chunkSize);
+        if (end < para.length) {
+          const lastBreak = Math.max(para.lastIndexOf('\n', end), para.lastIndexOf('. ', end));
+          if (lastBreak > offset + Math.floor(chunkSize * 0.4)) {
+            end = lastBreak + 1;
+          }
+        }
+        chunks.push(para.slice(offset, end).trim());
+        if (end >= para.length) break;
+        offset = Math.max(offset + 1, end - 80);
+      }
+      continue;
+    }
+
+    if (!current) {
+      current = para;
+    } else if (current.length + 2 + para.length <= chunkSize) {
+      current = `${current}\n\n${para}`;
+    } else {
+      flushCurrent();
+      current = para;
+    }
+  }
+  flushCurrent();
+  return chunks.length > 0 ? chunks : [text.slice(0, chunkSize)];
+}
+
+/**
+ * Picks the most relevant section(s) from a long knowledge article/PDF so content
+ * on later pages is not silently truncated after the first 1,800 characters.
+ */
+function extractRelevantExcerpt(
+  cleanBody: string,
+  tokens: string[],
+  maxExcerptChars: number
+): string {
+  if (cleanBody.length <= maxExcerptChars) {
+    return cleanBody;
+  }
+
+  const chunks = splitTextIntoChunks(cleanBody, 750);
+  if (chunks.length <= 1 || tokens.length === 0) {
+    return `${cleanBody.slice(0, maxExcerptChars - 3)}...`;
+  }
+
+  const scoredChunks = chunks.map((chunk, idx) => {
+    const norm = normalizeForSearch(chunk);
+    let hits = 0;
+    for (const tok of tokens) {
+      if (norm.includes(tok)) hits += 1;
+    }
+    return { idx, chunk, hits };
+  });
+
+  scoredChunks.sort((a, b) => b.hits - a.hits || a.idx - b.idx);
+
+  if (scoredChunks[0].hits === 0) {
+    return `${cleanBody.slice(0, maxExcerptChars - 3)}...`;
+  }
+
+  const chosen: Array<{ idx: number; chunk: string }> = [];
+  let used = 0;
+  for (const candidate of scoredChunks) {
+    if (candidate.hits === 0 && chosen.length > 0) break;
+    const addedLen = candidate.chunk.length + (chosen.length > 0 ? 7 : 0);
+    if (used + addedLen > maxExcerptChars) {
+      if (chosen.length === 0) {
+        chosen.push({
+          idx: candidate.idx,
+          chunk: `${candidate.chunk.slice(0, maxExcerptChars - 3)}...`,
+        });
+      }
+      continue;
+    }
+    chosen.push({ idx: candidate.idx, chunk: candidate.chunk });
+    used += addedLen;
+    if (chosen.length >= 2) break;
+  }
+
+  chosen.sort((a, b) => a.idx - b.idx);
+  const parts: string[] = [];
+  if (chosen[0].idx > 0) {
+    parts.push('...');
+  }
+  for (let i = 0; i < chosen.length; i += 1) {
+    if (i > 0 && chosen[i].idx > chosen[i - 1].idx + 1) {
+      parts.push('...');
+    }
+    parts.push(chosen[i].chunk);
+  }
+  const hasTrailing = chosen[chosen.length - 1].idx < chunks.length - 1;
+  if (hasTrailing) {
+    parts.push('...');
+  }
+
+  return parts.join('\n').slice(0, maxExcerptChars);
 }
 
 /**
@@ -123,12 +243,18 @@ export function selectRelevantKnowledge(params: {
 
       const itemSlug = (item.challengeSlug || '').trim().toLowerCase();
       if (itemSlug) {
+        const slugParts = itemSlug.split(/[-_]+/).filter((p) => p.length >= 3);
+        const matchesSlug = tokens.some(
+          (tok) =>
+            (tok.length >= 4 && (itemSlug.includes(tok) || tok.includes(itemSlug))) ||
+            slugParts.includes(tok)
+        );
         if (targetSlug && itemSlug === targetSlug) {
           score += 120; // Direct challenge match wins clearly
-        } else if (tokens.some((tok) => itemSlug.includes(tok) || tok.includes(itemSlug))) {
+        } else if (matchesSlug) {
           score += 80;
         } else {
-          // Scoped to a different challenge -> penalize so unrelated challenge hints don't collide
+          // Scoped to a different challenge -> penalize so hints from unrelated labs don't leak into context
           score -= 40;
         }
       }
@@ -139,8 +265,8 @@ export function selectRelevantKnowledge(params: {
         score += 8;
       }
 
-      const titleNorm = item.title.toLowerCase();
-      const bodyNorm = item.content.toLowerCase();
+      const titleNorm = normalizeForSearch(item.title);
+      const bodyNorm = normalizeForSearch(item.content);
       for (const tok of tokens) {
         if (titleNorm.includes(tok)) score += 16;
         if (bodyNorm.includes(tok)) score += 6;
@@ -167,11 +293,8 @@ export function selectRelevantKnowledge(params: {
     if (remaining < 180) break;
 
     const cleanBody = item.content.trim();
-    const sliceLimit = Math.min(cleanBody.length, remaining, 1800);
-    const excerpt =
-      sliceLimit < cleanBody.length
-        ? `${cleanBody.slice(0, sliceLimit - 3)}...`
-        : cleanBody;
+    const maxExcerptChars = Math.min(remaining, 1800);
+    const excerpt = extractRelevantExcerpt(cleanBody, tokens, maxExcerptChars);
 
     usedChars += excerpt.length + item.title.length + 40;
     selected.push({
@@ -238,6 +361,7 @@ export async function extractTextFromUploadedFile(params: {
   const tmpPath = path.join(os.tmpdir(), `sia-pdf-${randomUUID()}.pdf`);
   try {
     await fs.writeFile(tmpPath, buffer);
+    // Invoke poppler `pdftotext` via execFile (no shell interpolation) on a temp file bounded by timeout
     const { stdout } = await execFileAsync('pdftotext', ['-layout', '-enc', 'UTF-8', tmpPath, '-'], {
       maxBuffer: 10 * 1024 * 1024,
       timeout: 15_000,

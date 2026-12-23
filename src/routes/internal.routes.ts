@@ -1,15 +1,21 @@
 import { NextFunction, Request, Response, Router } from 'express';
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { config } from '../config';
-import { exportSiaBackup, restoreSiaBackup } from '../controllers/internal-sia.controller';
+import {
+  exportSiaBackup,
+  restoreSiaBackup,
+  syncChallengeDeleted,
+  syncChallengeUpdated,
+  syncUserDeleted,
+} from '../controllers/internal-sia.controller';
 
 const router = Router();
 
+// Hash me SHA-256 para timingSafeEqual që të mos ketë side-channel nga gjatësia e sekretit.
 function matchSecret(provided: string, expected: string): boolean {
-  const a = Buffer.from(provided, 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  if (a.length !== b.length) return false;
-  return timingSafeEqual(a, b);
+  const hashA = createHash('sha256').update(provided, 'utf8').digest();
+  const hashB = createHash('sha256').update(expected, 'utf8').digest();
+  return timingSafeEqual(hashA, hashB);
 }
 
 router.use((req: Request, res: Response, next: NextFunction) => {
@@ -30,5 +36,8 @@ router.use((req: Request, res: Response, next: NextFunction) => {
 
 router.get('/export', exportSiaBackup);
 router.post('/restore', restoreSiaBackup);
+router.post('/sync/challenge-updated', syncChallengeUpdated);
+router.post('/sync/challenge-deleted', syncChallengeDeleted);
+router.post('/sync/user-deleted', syncUserDeleted);
 
 export default router;

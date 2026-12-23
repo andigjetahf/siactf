@@ -4,6 +4,8 @@ import cors from 'cors';
 import { config } from './config';
 import siaRoutes from './routes/sia.routes';
 import internalRoutes from './routes/internal.routes';
+import { prisma } from './lib/prisma';
+import { disconnectRedis, getRedisClient } from './lib/redis';
 import { ensureSiaConfig, isCloudflareConfigured } from './services/cloudflare-ai.service';
 
 // Prefer IPv4 DNS results so Cloudflare / internal container HTTP stays fast
@@ -35,7 +37,15 @@ app.get('/health', (_req, res) => {
   });
 });
 
-app.use('/api/sia', siaRoutes);
+app.use(
+  '/api/sia',
+  (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    next();
+  },
+  siaRoutes
+);
 app.use('/api/internal/sia', internalRoutes);
 
 app.use((_req, res) => {
@@ -44,28 +54,44 @@ app.use((_req, res) => {
 
 app.use(
   (
-    err: unknown,
+    err: any,
     _req: express.Request,
     res: express.Response,
     _next: express.NextFunction
   ) => {
     console.error('[SiaService] Unhandled error:', err);
-    res.status(500).json({
+    const rawStatus = Number(err?.status ?? err?.statusCode);
+    const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+    res.status(status).json({
       error: err instanceof Error ? err.message : 'Internal server error',
     });
   }
 );
 
 async function start(): Promise<void> {
+  getRedisClient();
   await ensureSiaConfig().catch((err) => {
     console.warn('[SiaService] Initial SiaConfig seed warning:', err?.message || err);
   });
 
-  app.listen(config.port, () => {
+  const server = app.listen(config.port, () => {
     console.log(
       `[SiaService] Running on port ${config.port} | Cloudflare AI configured=${isCloudflareConfigured()} | CoreBackend=${config.coreBackendUrl}`
     );
   });
+
+  const shutdown = async (signal: string) => {
+    console.log(`[SiaService] Received ${signal}. Shutting down...`);
+    server.close(async () => {
+      await disconnectRedis().catch(() => null);
+      await prisma.$disconnect().catch(() => null);
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 10_000).unref();
+  };
+
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
 }
 
 start().catch((err) => {
